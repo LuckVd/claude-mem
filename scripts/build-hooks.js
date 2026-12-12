@@ -47,10 +47,6 @@ const POSTHOG_OPTIONAL_IMPORTS = ['@opentelemetry/api'];
 // worker crash names the real symbol instead of a two-letter minified id.
 const SOURCEMAP_OPTS = { sourcemap: true, sourcesContent: false };
 
-// A bundle must parse and must not carry an absolute build path. esbuild emits a
-// closed, self-consistent module graph and we now ship it verbatim, so either
-// failure means a real regression — fail the build rather than ship a bundle
-// that throws at load or leaks the builder's filesystem layout.
 // Bundles that inline Zod must keep its MIT copyright and permission notice
 // with the distributed copy (#7133). The notice is read from the resolved
 // zod package so the version and text stay in sync; a missing LICENSE fails
@@ -70,6 +66,10 @@ function buildZodLicenseBanner() {
   ].join('\n');
 }
 
+// A bundle must parse and must not carry an absolute build path. esbuild emits a
+// closed, self-consistent module graph and we now ship it verbatim, so either
+// failure means a real regression — fail the build rather than ship a bundle
+// that throws at load or leaks the builder's filesystem layout.
 function assertBundleIntegrity(filePath) {
   const content = fs.readFileSync(filePath, 'utf-8');
   try {
