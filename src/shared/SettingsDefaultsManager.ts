@@ -49,6 +49,9 @@ const RETIRED_OPENROUTER_DEFAULT_MODELS: ReadonlySet<string> = new Set([
   'xiaomi/mimo-v2-flash:free',
   // OpenRouter lists no endpoint for it any more: every observer call 404s (#7179).
   'cohere/north-mini-code:free',
+  // Same again: its endpoints list is empty and the id is gone from the public
+  // model list, so every observer call 404s (#7440).
+  'meta/muse-ember-1.1:free',
 ]);
 
 /**
@@ -699,9 +702,12 @@ export class SettingsDefaultsManager {
     // OpenRouterObservationProvider when CLAUDE_MEM_SERVER_MODEL is unset.
     // Changing it strands installs that were seeded with the old id: add that
     // id to RETIRED_OPENROUTER_DEFAULT_MODELS.
-    // Picked 2026-12-13: 97.9% of 38,177 observer turns succeeded on it in the
-    // week before, and two providers serve it.
-    CLAUDE_MEM_OPENROUTER_MODEL: 'meta/muse-ember-1.1:free',
+    // Picked 2026-12-18: free with a 1M-token context like the outgoing id,
+    // served by NVIDIA's own endpoint, and it accepts the reasoning flag the
+    // observer sends. No current free id has two providers, so the single
+    // serving provider is the trade-off (the paid meta/muse-ember-1.1 still
+    // has two, but the default must not start charging people).
+    CLAUDE_MEM_OPENROUTER_MODEL: 'nvidia/nemotron-3-ultra-550b-a55b:free',
     CLAUDE_MEM_OPENROUTER_BASE_URL: '',  // #2382/#2590/#2622/#2393 — optional OpenAI-compatible base URL (e.g. https://api.deepseek.com, http://localhost:1234/v1). Empty = default OpenRouter endpoint.
     CLAUDE_MEM_OPENROUTER_TEMPERATURE: '',
     CLAUDE_MEM_OPENROUTER_SITE_URL: '',  // Optional: for OpenRouter analytics

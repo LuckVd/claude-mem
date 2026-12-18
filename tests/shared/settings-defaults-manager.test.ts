@@ -819,9 +819,10 @@ describe('SettingsDefaultsManager', () => {
     });
 
     // Installs were seeded with shipped OpenRouter defaults that OpenRouter
-    // has since stopped serving: xiaomi/mimo-v2-flash:free (#3659) and later
-    // cohere/north-mini-code:free (#7179). Each observer call to a retired id
-    // 404s and nothing is remembered. Only the openrouter.ai tuple is rewritten.
+    // has since stopped serving: xiaomi/mimo-v2-flash:free (#3659), then
+    // cohere/north-mini-code:free (#7179), then meta/muse-ember-1.1:free
+    // (#7440). Each observer call to a retired id 404s and nothing is
+    // remembered. Only the openrouter.ai tuple is rewritten.
     describe('retired OpenRouter default model migration', () => {
       const RETIRED = 'xiaomi/mimo-v2-flash:free';
       const CURRENT = SettingsDefaultsManager.getAllDefaults().CLAUDE_MEM_OPENROUTER_MODEL;
@@ -832,7 +833,7 @@ describe('SettingsDefaultsManager', () => {
       }
 
       it('ships a default that is not itself retired', () => {
-        expect(CURRENT).toBe('meta/muse-ember-1.1:free');
+        expect(CURRENT).toBe('nvidia/nemotron-3-ultra-550b-a55b:free');
         expect(CURRENT).not.toBe(RETIRED);
       });
 
@@ -892,7 +893,29 @@ describe('SettingsDefaultsManager', () => {
         expect(JSON.parse(readFileSync(settingsPath, 'utf-8')).CLAUDE_MEM_OPENROUTER_MODEL).toBe(CURRENT);
         const [logLine, ...extra] = migrationWarnings(first.warnings);
         expect(extra).toEqual([]);
-        expect(logLine).toContain('cohere/north-mini-code:free to meta/muse-ember-1.1:free');
+        expect(logLine).toContain(`cohere/north-mini-code:free to ${CURRENT}`);
+        expect(logLine).toContain(settingsPath);
+
+        expect(JSON.parse(readFileSync(settingsPath, 'utf-8')).CLAUDE_MEM_OPENROUTER_API_KEY).toBe('sk-or-personal');
+        const second = captureWarnings(() => SettingsDefaultsManager.loadFromFile(settingsPath));
+        expect(second.value.CLAUDE_MEM_OPENROUTER_MODEL).toBe(CURRENT);
+        expect(migrationWarnings(second.warnings)).toEqual([]);
+      });
+
+      it('moves a saved meta/muse-ember-1.1:free default once and keeps the key (#7440)', () => {
+        writeFileSync(settingsPath, JSON.stringify({
+          CLAUDE_MEM_PROVIDER: 'openrouter',
+          CLAUDE_MEM_OPENROUTER_API_KEY: 'sk-or-personal',
+          CLAUDE_MEM_OPENROUTER_MODEL: 'meta/muse-ember-1.1:free',
+        }));
+
+        const first = captureWarnings(() => SettingsDefaultsManager.loadFromFile(settingsPath));
+
+        expect(first.value.CLAUDE_MEM_OPENROUTER_MODEL).toBe(CURRENT);
+        expect(JSON.parse(readFileSync(settingsPath, 'utf-8')).CLAUDE_MEM_OPENROUTER_MODEL).toBe(CURRENT);
+        const [logLine, ...extra] = migrationWarnings(first.warnings);
+        expect(extra).toEqual([]);
+        expect(logLine).toContain(`meta/muse-ember-1.1:free to ${CURRENT}`);
         expect(logLine).toContain(settingsPath);
 
         expect(JSON.parse(readFileSync(settingsPath, 'utf-8')).CLAUDE_MEM_OPENROUTER_API_KEY).toBe('sk-or-personal');
