@@ -62,6 +62,7 @@ import { runWorkerDependencyPreflight } from './worker/dependency-preflight.js';
 import { provisionTreeSitterCliForPluginRoot } from './worker/tree-sitter-cli-provisioning.js';
 import { IdleExitMonitor, idleExitWindowMs, parseIdleExitMs } from './worker/idle-exit-monitor.js';
 import { isWorkerAutostartDisabled } from '../shared/worker-autostart.js';
+import { exitWorkerProcess } from '../shared/exit-worker-process.js';
 import {
   AUTO_UPDATE_FIRST_TICK_DELAY_MS,
   AUTO_UPDATE_TICK_INTERVAL_MS,
@@ -626,8 +627,8 @@ export class WorkerService implements WorkerRef {
         // the route path exits via flushResponseThen and the signal path via
         // the supervisor's signal handler — so the idle path owns its exit.
         void this.shutdown('idle').then(
-          () => process.exit(0),
-          () => process.exit(0),
+          () => exitWorkerProcess(0),
+          () => exitWorkerProcess(0),
         );
       },
     });

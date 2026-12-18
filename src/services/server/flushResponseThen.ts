@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import { exitWorkerProcess } from '../../shared/exit-worker-process.js';
 
 export function flushResponseThen(
   res: Response,
@@ -9,7 +10,7 @@ export function flushResponseThen(
     try {
       await action();
     } finally {
-      process.exit(0);
+      exitWorkerProcess(0);
     }
   });
   res.json(payload);

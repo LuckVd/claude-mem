@@ -11,6 +11,7 @@ import { runShutdownCascade } from './shutdown.js';
 import { startHealthChecker, stopHealthChecker } from './health-checker.js';
 import { sweepOrphanedChromaTrees } from './orphan-chroma-sweep.js';
 import { paths } from '../shared/paths.js';
+import { exitWorkerProcess } from '../shared/exit-worker-process.js';
 
 // Moved beside worker PID verification so npx-cli callers can read the PID file
 // without importing the supervisor; re-exported so existing imports keep working.
@@ -109,7 +110,7 @@ class Supervisor {
         }
       }
 
-      process.exit(0);
+      exitWorkerProcess(0);
     };
 
     process.on('SIGTERM', () => void handleSignal('SIGTERM'));
