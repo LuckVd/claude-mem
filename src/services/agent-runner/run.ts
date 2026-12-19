@@ -140,8 +140,8 @@ export interface AgentRunnerDependencies {
   buildEnv: (agent: TaskAgentId) => Promise<NodeJS.ProcessEnv>;
   /** Runtime platform, injectable so the Windows confinement gate is regression-testable. */
   platform: () => NodeJS.Platform;
-  /** The user's own OpenCode default model and custom providers, kept in an otherwise isolated run. */
-  opencodeUserConfig?: () => { model?: string; provider?: Record<string, unknown> };
+  /** The user's own OpenCode default model, small model and custom providers, kept in an otherwise isolated run. */
+  opencodeUserConfig?: () => { model?: string; smallModel?: string; provider?: Record<string, unknown> };
 }
 
 async function defaultEnv(agent: TaskAgentId): Promise<NodeJS.ProcessEnv> {
@@ -415,23 +415,28 @@ export function opencodeAnswer(stdout: string): string {
 
 /**
  * The parts of the user's own OpenCode config an isolated run must keep: the
- * default model (when no step pins one) and custom provider definitions, which
- * may be the only place a provider the owner configured is described. Tools,
- * plugins, MCP servers and agents are deliberately not carried over; the run's
- * own config replaces those. An unreadable or absent config yields nothing, and
- * the CLI then falls back to its own defaults as before. No project config is
- * read: the run is isolated from the task folder's own `opencode.json`, and an
- * explicit `OPENCODE_CONFIG` replaces the global config outright rather than
- * merging with it, as this reader always did.
+ * default model (when no step pins one), the small model (which the CLI uses
+ * for title generation and other cheap work) and custom provider definitions,
+ * which may be the only place a provider the owner configured is described.
+ * Tools, plugins, MCP servers and agents are deliberately not carried over; the
+ * run's own config replaces those. An unreadable or absent config yields
+ * nothing, and the CLI then falls back to its own defaults as before. No
+ * project config is read: the run is isolated from the task folder's own
+ * `opencode.json`, and an explicit `OPENCODE_CONFIG` replaces the global config
+ * outright rather than merging with it, as this reader always did.
  */
-export function readOpenCodeUserConfig(): { model?: string; provider?: Record<string, unknown> } {
+export function readOpenCodeUserConfig(): { model?: string; smallModel?: string; provider?: Record<string, unknown> } {
   const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode');
-  const { model, provider } = readOpenCodeHostConfig({
+  const { model, smallModel, provider } = readOpenCodeHostConfig({
     configDir,
     includeProject: false,
     explicitConfigMode: 'replace',
   });
-  return { ...(model ? { model } : {}), ...(provider ? { provider } : {}) };
+  return {
+    ...(model ? { model } : {}),
+    ...(smallModel ? { smallModel } : {}),
+    ...(provider ? { provider } : {}),
+  };
 }
 
 /**
@@ -510,9 +515,13 @@ function opencodeAsk(agent: TaskAgent, _task: AgentTask, dependencies: AgentRunn
     mkdirSync(configDirectory, { recursive: true });
     writeFileSync(join(configDirectory, 'opencode.json'), JSON.stringify({
       $schema: 'https://opencode.ai/config.json',
-      // The owner's default model and providers survive; everything else below
-      // is the run's own boundary and overrides what the user configured.
+      // The owner's default model, small model and providers survive; everything
+      // else below is the run's own boundary and overrides what the user
+      // configured. The small model is written in the V1 `small_model` form, the
+      // one key both CLI lines accept (2.x maps it to the title agent), so title
+      // generation bills the model the owner picked instead of a default family.
       ...(userConfig.model ? { model: userConfig.model } : {}),
+      ...(userConfig.smallModel ? { small_model: userConfig.smallModel } : {}),
       ...(userConfig.provider ? { provider: userConfig.provider } : {}),
       mcp: {},
       permission: { edit: 'deny', bash: 'deny', webfetch: 'deny', external_directory: 'deny' },

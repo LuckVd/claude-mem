@@ -428,8 +428,11 @@ describe('agent runner', () => {
         detect: async () => agents('opencode'), query: neverQuery, spawn: fakeOpenCodeCli(version, calls, call => {
           const runEnv = call.options.env as Record<string, string>;
           const config = JSON.parse(readFileSync(join(runEnv.XDG_CONFIG_HOME, 'opencode', 'opencode.json'), 'utf8'));
-          // The owner's default model and custom provider survive the isolation.
+          // The owner's default model, small model and custom provider survive the isolation.
           expect(config.model).toBe('custom/default');
+          // The small model rides along in the V1 key both CLI lines accept, so
+          // title generation bills the owner's pick instead of a default family (#7459).
+          expect(config.small_model).toBe('custom/small');
           expect(config.provider).toEqual({ custom: { models: { 'owned/model': {} } } });
           expect(config.mcp).toEqual({});
           expect(config.permission).toEqual({ edit: 'deny', bash: 'deny', webfetch: 'deny', external_directory: 'deny' });
@@ -446,7 +449,7 @@ describe('agent runner', () => {
           call.child.stdout.emit('data', `${JSON.stringify({ type: 'text', part: { type: 'text', text: '"opencode"}' } })}\n`);
           call.child.emit('close', 0);
         }), buildEnv: async () => ({ ...(await env()), OPENCODE_CONFIG_CONTENT: '{"agent":{"claude-mem-refresh":{"permission":{"*":"allow"}}}}' }),
-        opencodeUserConfig: () => ({ model: 'custom/default', provider: { custom: { models: { 'owned/model': {} } } } }),
+        opencodeUserConfig: () => ({ model: 'custom/default', smallModel: 'custom/small', provider: { custom: { models: { 'owned/model': {} } } } }),
       });
       expect(result).toEqual({ state: 'ok', agent: 'opencode', result: 'inline done: {"ok":"opencode"}', error: null, attempts: [] });
       // One version check for the run, then one `run` per step.
@@ -598,6 +601,35 @@ describe('agent runner', () => {
       expect(readOpenCodeUserConfig()).toEqual({
         model: 'custom/default',
         provider: { custom: { models: { 'owned/model': {} } } },
+      });
+    } finally {
+      if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
+      if (previousConfig === undefined) delete process.env.OPENCODE_CONFIG; else process.env.OPENCODE_CONFIG = previousConfig;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('OpenCode: the host small model rides along to the isolated config, in either config form (#7459)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'opencode-user-config-small-'));
+    const previousXdg = process.env.XDG_CONFIG_HOME;
+    const previousConfig = process.env.OPENCODE_CONFIG;
+    try {
+      const configDir = join(home, 'opencode');
+      mkdirSync(configDir, { recursive: true });
+      // V1 key first, then the V2 title-agent form: the shared reader maps both
+      // to one small model, and the V2 file overrides it field by field.
+      writeFileSync(join(configDir, 'opencode.json'), JSON.stringify({
+        model: 'custom/default',
+        small_model: 'v1/small',
+      }));
+      writeFileSync(join(configDir, 'opencode.jsonc'), `{
+        "agents": { "title": { "model": "v2/title" } },
+      }`);
+      process.env.XDG_CONFIG_HOME = home;
+      delete process.env.OPENCODE_CONFIG;
+      expect(readOpenCodeUserConfig()).toEqual({
+        model: 'custom/default',
+        smallModel: 'v2/title',
       });
     } finally {
       if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
