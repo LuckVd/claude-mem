@@ -21,7 +21,7 @@ function writeFixture(root: string, relative: string, content: string): void {
   writeFileSync(path, content);
 }
 
-function runInstaller(missingKey: boolean) {
+function runInstaller(missingKey: boolean, extra: { options?: string; settingsEnv?: Record<string, string> } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'install-non-tty-'));
   try {
     const source = join(root, 'package');
@@ -37,7 +37,8 @@ function runInstaller(missingKey: boolean) {
       'hermes/provider.py': 'hermes fixture',
     };
     for (const [file, content] of Object.entries(files)) writeFixture(source, file, content);
-    writeFixture(root, 'data/settings.json', JSON.stringify({ env: { CLAUDE_MEM_WORKER_AUTOSTART: 'false' } }));
+    writeFixture(root, 'data/settings.json', JSON.stringify({ env: { CLAUDE_MEM_WORKER_AUTOSTART: 'false', ...extra.settingsEnv } }));
+    const optionsExpression = extra.options ?? (missingKey ? "{ provider: 'gemini', noAutoStart: true }" : '{ noAutoStart: true }');
     const child = Bun.spawnSync([process.execPath, '-e', `
       import { mock } from 'bun:test';
       import { join } from 'path';
@@ -77,12 +78,14 @@ function runInstaller(missingKey: boolean) {
         throw new Error('Unexpected network request');
       };
       const { runInstallCommand } = await import(at('npx-cli/commands/install.js'));
-      await runInstallCommand(${missingKey ? "{ provider: 'gemini', noAutoStart: true }" : "{ noAutoStart: true }"});
+      await runInstallCommand(${optionsExpression});
     `], { env: isolatedEnv(root), stdout: 'pipe', stderr: 'pipe', timeout: 20_000 });
     const output = new TextDecoder().decode(child.stdout) + new TextDecoder().decode(child.stderr);
     const marketplace = join(root, 'claude', 'plugins', 'marketplaces', 'thedotmack');
-    return { exitCode: child.exitCode, output, files: Object.fromEntries(Object.keys(files).map(file => [file,
-      existsSync(join(marketplace, file)) ? readFileSync(join(marketplace, file), 'utf8') : null])) };
+    return { exitCode: child.exitCode, output,
+      settings: JSON.parse(readFileSync(join(root, 'data', 'settings.json'), 'utf8')) as Record<string, string>,
+      files: Object.fromEntries(Object.keys(files).map(file => [file,
+        existsSync(join(marketplace, file)) ? readFileSync(join(marketplace, file), 'utf8') : null])) };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -119,6 +122,55 @@ describe('non-TTY installer', () => {
     expect(result.files['omp/hooks/claude-mem.ts']).toBe('omp fixture');
     expect(result.files['hermes/provider.py']).toBe('hermes fixture');
     expect(JSON.parse(result.files['.claude-plugin/marketplace.json']!)).toEqual({ plugins: [{ name: 'claude-mem', source: './plugin' }] });
+  });
+
+  for (const provider of ['openrouter', 'gemini', 'codex'] as const) {
+    it(`stops ${provider} immediately without waiting for a browser sign-in`, () => {
+      const settingsEnv: Record<string, string> = provider === 'openrouter'
+        ? { CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_OPENROUTER_API_KEY: 'sk-or-v1-personal', CLAUDE_MEM_OPENROUTER_BASE_URL: '' }
+        : provider === 'gemini'
+          ? { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_GEMINI_API_KEY: 'AIza-personal' }
+          : {};
+      const result = runInstaller(false, { options: `{ provider: '${provider}', noAutoStart: true }`, settingsEnv });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain(`OAuth login is required to finish installation.`);
+      expect(result.output).toContain('`--provider ' + provider + '` needs a cmem.ai sign-in in a browser');
+      expect(result.output).toContain('Run `npx claude-mem install --provider ' + provider + '`');
+      expect(result.output).toContain('save the provider in ~/.claude-mem/settings.json');
+      expect(result.output).toContain('--provider claude');
+      expect(result.output).toContain('--provider host');
+      expect(result.output).not.toContain('NETWORK_REQUEST:');
+      expect(result.output).not.toContain('EVENT:install_completed');
+    });
+  }
+
+  for (const provider of ['claude'] as const) {
+    it(`completes an explicit ${provider} install without an account or network`, () => {
+      const result = runInstaller(false, { options: `{ provider: '${provider}', noAutoStart: true }` });
+      if (result.exitCode !== 0) console.error(result.output);
+      expect(result.exitCode).toBe(0);
+      expect(result.output).not.toContain('NETWORK_REQUEST:');
+      expect(result.output).not.toContain('EVENT:installer_oauth_started');
+      expect(result.output).toContain('EVENT:install_completed:');
+    });
+  }
+
+  it('keeps a saved personal provider without an account or network on a clean non-interactive run', () => {
+    const result = runInstaller(false, {
+      settingsEnv: {
+        CLAUDE_MEM_PROVIDER: 'openrouter',
+        CLAUDE_MEM_OPENROUTER_API_KEY: 'sk-or-v1-personal',
+        CLAUDE_MEM_OPENROUTER_BASE_URL: '',
+      },
+    });
+    if (result.exitCode !== 0) console.error(result.output);
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain('Non-interactive run: keeping the configured provider (openrouter).');
+    expect(result.output).toContain('EVENT:install_completed:');
+    expect(result.output).not.toContain('NETWORK_REQUEST:');
+    expect(result.output).not.toContain('EVENT:installer_oauth_started');
+    expect(result.settings.CLAUDE_MEM_PROVIDER).toBe('openrouter');
+    expect(result.settings.CLAUDE_MEM_OPENROUTER_API_KEY).toBe('sk-or-v1-personal');
   });
 
   it('ships OMP and Hermes sources', () => {

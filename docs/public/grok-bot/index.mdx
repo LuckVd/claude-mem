@@ -71,7 +71,7 @@ npx claude-mem install --ide grok-bot --runtime server --server-url https://YOUR
 npx claude-mem install --ide grok-bot --provider openrouter
 ```
 
-`--provider` also still accepts `claude` and `gemini`. Passing an explicit `--provider` skips the sign-in step.
+`--provider` also still accepts `claude` and `gemini`. `--provider claude` and `--provider host` skip the sign-in step; `--provider codex`, `--provider gemini` and `--provider openrouter` need a cmem.ai sign-in in a browser, even with a personal key or local Codex login. A non-interactive install with one of those explicit providers stops with instructions instead of waiting for a browser.
 
 <Warning>
 `npm install -g claude-mem` installs the SDK only. It does not start the worker, watcher, or observer. Always use `npx claude-mem install`.

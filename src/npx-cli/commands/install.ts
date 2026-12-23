@@ -2899,11 +2899,26 @@ async function promptTelemetryOptIn(): Promise<void> {
  * `openrouter` and `codex` are NOT exempt — openrouter is the transport for
  * the cmem gateway, so an explicit `openrouter` install may still be reaching
  * cmem.ai, and gemini and codex are bring-your-own providers that sign in
- * like any other. With no flag at all the provider screen can still offer
- * CMEM Pro, so login must happen first.
+ * like any other (personal keys and Codex login do not skip it). With no flag
+ * at all the provider screen can still offer CMEM Pro, so login must happen
+ * first. A provider reused from settings (`persisted`) skips login; a
+ * non-interactive explicit provider that still needs the browser sign-in
+ * stops with instructions instead of waiting for a browser it cannot open.
  */
 export function providerNeedsAccount(provider: InstallOptions['provider']): boolean {
   return provider !== 'claude' && provider !== 'host';
+}
+
+/**
+ * What a non-interactive run says when an explicit provider needs the cmem.ai
+ * browser sign-in. A scripted install cannot finish that sign-in, so it stops
+ * before starting a pairing instead of waiting for a browser it cannot open.
+ */
+export function nonInteractiveProviderLoginMessage(provider: string | undefined): string {
+  if (!provider || provider === 'cmem') {
+    return 'CMEM Pro needs a cmem.ai sign-in in a browser, which a non-interactive install cannot complete. Run `npx claude-mem install --ide grok-bot` in an interactive terminal to sign in, or use `--provider claude` or `--provider host` to install without a claude-mem account.';
+  }
+  return `\`--provider ${provider}\` needs a cmem.ai sign-in in a browser, which a non-interactive install cannot complete. Run \`npx claude-mem install --provider ${provider}\` in an interactive terminal to sign in, save the provider in ~/.claude-mem/settings.json and run without \`--provider\` (a saved provider is kept without signing in), or use \`--provider claude\` or \`--provider host\` to install without a claude-mem account.`;
 }
 
 export interface InstallOptions {
@@ -4010,6 +4025,10 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     } else if (isInteractive && !options.provider) {
       // Sign-in waits for the provider prompt (CMEM Pro only).
     } else if (providerNeedsAccount(options.provider)) {
+      if (!isInteractive) {
+        console.error(`OAuth login is required to finish installation. ${nonInteractiveProviderLoginMessage(options.provider)}`);
+        process.exit(1);
+      }
       oauthPairing = await requireInstallerOAuthLogin(version);
       if (!oauthPairing) {
         if (isInteractive) p.cancel('OAuth login is required to finish installation.');
