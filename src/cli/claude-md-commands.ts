@@ -25,6 +25,7 @@ import { ensureDirectoryExists, resolveSymlinkWriteTarget } from '../shared/atom
 import { paths } from '../shared/paths.js';
 import { streamRows } from '../services/sqlite/stream-rows.js';
 import { parseContextCountValue } from '../shared/context-count.js';
+import { projectScopeSql } from '../services/sqlite/project-read-keys.js';
 
 const DB_PATH = paths.database();
 const SETTINGS_PATH = paths.settings();
@@ -299,14 +300,25 @@ function findObservationsByFolders(
  * finalized when the generator finishes, including on an early break.
  */
 function* mergeObservationsNewestFirst(db: Database, project: string): Generator<ObservationRow> {
+  // Folder CLAUDE.md rows follow the standard project read: rows stored under
+  // `project` plus rows merged into it — adopting a worktree stamps its rows
+  // merged_into_project while their project stays the worktree key (#7822),
+  // so a bare `project = ?` filter drops them. The read-only open here skips
+  // migrations, so a database without the merged_into_project column keeps
+  // the legacy project-only filter.
+  const columns = db.prepare('PRAGMA table_info(observations)').all() as Array<{ name: string }>;
+  const hasMergedIntoColumn = columns.some(column => column.name === 'merged_into_project');
+  const scope = hasMergedIntoColumn
+    ? projectScopeSql('o', [project], { includeMerged: true })
+    : { sql: 'o.project COLLATE NOCASE = ?', params: [project] };
   const statements = [`>= ${MILLIS_EPOCH_FLOOR}`, `< ${MILLIS_EPOCH_FLOOR}`].map(range => db.prepare(`
     SELECT o.*
     FROM observations o
-    WHERE o.project COLLATE NOCASE = ? AND o.created_at_epoch ${range}
+    WHERE ${scope.sql} AND o.created_at_epoch ${range}
     ORDER BY o.created_at_epoch DESC, o.id DESC
   `));
   try {
-    const streams = statements.map(statement => (streamRows(statement, project) as Iterable<ObservationRow>)[Symbol.iterator]());
+    const streams = statements.map(statement => (streamRows(statement, ...scope.params) as Iterable<ObservationRow>)[Symbol.iterator]());
     const heads = streams.map(stream => stream.next());
     while (true) {
       let pick = -1;
