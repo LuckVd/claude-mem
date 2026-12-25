@@ -50,7 +50,7 @@ import { openConfiguredSqliteDatabase } from './sqlite/connection.js';
 import { pruneExpiredObserverCallUsage } from './sqlite/observer-usage-store.js';
 import { configureSupervisorSignalHandlers, getSupervisor, startSupervisor } from '../supervisor/index.js';
 import { sanitizeEnv } from '../supervisor/env-sanitizer.js';
-import { isPidAlive, setRegistryDegradedReporter } from '../supervisor/process-registry.js';
+import { isPidAlive, setRegistryDegradedReporter, type PidInfo } from '../supervisor/process-registry.js';
 
 import { ensureWorkerStarted as ensureWorkerStartedShared, getLastWorkerBootFailure, type WorkerStartResult } from './worker-spawner.js';
 import { acquireSpawnLock, releaseSpawnLock } from '../shared/worker-spawn-gate.js';
@@ -2351,6 +2351,47 @@ function runServerApiKeyCli(args: string[]): never {
   }
 }
 
+/**
+ * Remove the PID file of a worker this boot just killed in the reclaim.
+ *
+ * A SIGKILLed worker runs no more of its own code, so it can never delete its
+ * PID file, and a process that is exiting or not yet reaped by its parent
+ * still answers signal 0: verifyPidFileOwnership then reads the just-killed
+ * PID as a live worker with a matching start token, and the advisory PID-file
+ * gate below refuses this very boot ("Worker already running (PID alive)",
+ * #8128). Supervisor.start()'s validateWorkerPidFile would throw the same way
+ * one step later. The reclaim has already verified the port is free, so the
+ * file can only name a worker that cannot come back. Only a file whose raw
+ * PID is one of the PIDs this boot killed is removed — never a file written
+ * by a competitor that raced us to the port. A file that cannot be parsed is
+ * left alone: the gates already treat it as ownerless.
+ */
+export function removeKilledWorkerPidFile(killedPids: number[], pidFilePath: string = paths.workerPid()): void {
+  if (killedPids.length === 0) return;
+  let stale: PidInfo | null = null;
+  try {
+    stale = JSON.parse(readFileSync(pidFilePath, 'utf-8')) as PidInfo | null;
+  } catch {
+    return;
+  }
+  if (!stale || !killedPids.includes(stale.pid)) return;
+  try {
+    unlinkSync(pidFilePath);
+  } catch (error) {
+    logger.warn('SYSTEM', 'Failed to remove the PID file of the worker the reclaim killed', {
+      pid: stale.pid,
+      port: stale.port,
+      path: pidFilePath,
+    }, error instanceof Error ? error : new Error(String(error)));
+    return;
+  }
+  logger.info('SYSTEM', 'Removed the PID file of the worker the reclaim killed', {
+    pid: stale.pid,
+    port: stale.port,
+    startedAt: stale.startedAt,
+  });
+}
+
 export async function main() {
   bypassProxyForLoopback();
   const { command, args: commandArgs } = parseWorkerServiceCommand(process.argv.slice(2));
@@ -3019,6 +3060,9 @@ export async function main() {
         // /health (#4127). A foreign owner keeps the duplicate refusal.
         const reclaim = await reclaimUnresponsiveWorkerPort(port);
         if (reclaim.reclaimed) {
+          // The killed worker could not clean up its own PID file, and its PID
+          // can still read as alive at the gate below — remove it first (#8128).
+          removeKilledWorkerPidFile(reclaim.killedPids);
           logger.info('SYSTEM', 'Reclaimed the worker port — starting anyway', {
             port,
             killedPids: reclaim.killedPids,
