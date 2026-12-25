@@ -30,6 +30,18 @@ describe('local transcript archive', () => {
     expect(store.db.query("SELECT 1 FROM sqlite_master WHERE name='transcript_events'").get()).toBeNull();
   });
 
+  it('indexes slot lookups on a new archive and restores the index on an archive that predates it', () => {
+    const slotIndex = () => store.db.query(
+      "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_transcript_events_slot'").get();
+    write();
+    expect(slotIndex()).toBeTruthy();
+    // An archive created before the index existed picks it up on the next write.
+    store.db.exec('DROP INDEX idx_transcript_events_slot');
+    expect(slotIndex()).toBeNull();
+    write('canary survived');
+    expect(slotIndex()).toBeTruthy();
+  });
+
   it('keeps the unrelated table an old release left under the same name, and archives beside it', () => {
     // Releases before the current migration runner created this empty-by-default table.
     store.db.exec(`

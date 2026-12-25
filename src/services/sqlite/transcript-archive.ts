@@ -47,11 +47,26 @@ export function hasTranscriptArchive(db: Database): boolean {
   return !!db.query("SELECT 1 FROM pragma_table_info('transcript_events') WHERE name='session_db_id'").get();
 }
 
+// Slot-filtered lookups in write() must not visit every row of a turn. The
+// UNIQUE(session_db_id,prompt_number,sequence) index orders rows by sequence
+// but hides slot, so the turn check and the fragment diff below read the whole
+// turn once it grew, and the cost of archiving one event rose with every row
+// already in it. slot before sequence keeps fragment order inside a slot.
+// Archives created before the index pick it up lazily on the next write.
+function ensureSlotIndex(db: Database): void {
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_transcript_events_slot'").get()) {
+    db.exec('CREATE INDEX idx_transcript_events_slot ON transcript_events(session_db_id,prompt_number,slot,sequence)');
+  }
+}
+
 // Lazy and additive. A gzip member per bounded event fragment makes both a
 // seek and a privacy deletion local. FTS holds postings, no second raw body.
 // Keep the rowid stable across an identical Stop, never reuse a deleted ID.
 function ensureArchive(db: Database): void {
-  if (hasTranscriptArchive(db)) return;
+  if (hasTranscriptArchive(db)) {
+    ensureSlotIndex(db);
+    return;
+  }
   // Still there without session_db_id means it is the old release's table. Keep its rows under another name.
   if (db.query("SELECT 1 FROM sqlite_master WHERE name='transcript_events' AND type='table'").get()) {
     db.exec('ALTER TABLE transcript_events RENAME TO legacy_transcript_events');
@@ -81,6 +96,7 @@ function ensureArchive(db: Database): void {
         (SELECT id FROM sdk_sessions WHERE memory_session_id=OLD.memory_session_id);
     END;
   `);
+  ensureSlotIndex(db);
   createTranscriptMetaSchema(db);
 }
 
