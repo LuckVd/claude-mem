@@ -637,8 +637,11 @@ describe('semantic memory pagination', () => {
     });
   }
 
+  // With search by meaning on, date-ordered text pages walk the same merged
+  // list as every other order: the kinds combine before the offset applies,
+  // and the walk survives a vector outage or empty ranking mid-walk.
   for (const vector of ['flapping', 'zero vectors'] as const) {
-    it(`preserves per-kind text pages with search by meaning on (${vector})`, async () => {
+    it(`pages the merged text index with search by meaning on (${vector})`, async () => {
       const { vectors, manager } = fixture({ count: 24 });
       const searchByMeaning = vectors.searchByMeaning;
       let calls = 0;
@@ -649,6 +652,8 @@ describe('semantic memory pagination', () => {
         return searchByMeaning(...args);
       };
       const searchManager = manager();
+      const kinds = (n: number) => [`${n}`, `S${n}`, `P${n}`];
+      const newestFirst = Array.from({ length: 24 }, (_, index) => index + 1).flatMap(kinds);
       const pages = [];
       const expected = [];
       for (const offset of [0, 5, 10, 15, 20]) {
@@ -656,19 +661,57 @@ describe('semantic memory pagination', () => {
         const page = await searchManager.search({ query: 'Authentication', project: 'auth-service', orderBy: 'date_desc', limit: 5, offset }, telemetry);
         const text = page.content[0].text;
         pages.push({ offset, ids: textRowIds(text), header: text.split('\n')[0], count: telemetry.result_count, fallback: telemetry.fallback_reason });
-        const id = offset + 1;
-        const count = Math.min(5, 24 - offset);
+        const ids = newestFirst.slice(offset, offset + 5);
+        // The first page keeps the per-kind count header; deeper pages count
+        // the rows they display.
+        const perKind = Math.min(5, 24 - offset);
+        const headerCount = offset === 0 ? perKind * 3 : 5;
+        const counts = offset === 0 ? [perKind, perKind, perKind] : [
+          ids.filter(id => /^\d/.test(id)).length,
+          ids.filter(id => id.startsWith('S')).length,
+          ids.filter(id => id.startsWith('P')).length,
+        ];
         expected.push({
           offset,
-          ids: [`${id}`, `S${id}`, `P${id}`, `${id + 1}`, `S${id + 1}`],
-          header: `Found ${count * 3} result(s) matching "Authentication" (${count} obs, ${count} sessions, ${count} prompts)`,
-          count: count * 3,
+          ids,
+          header: `Found ${headerCount} result(s) matching "Authentication" (${counts[0]} obs, ${counts[1]} sessions, ${counts[2]} prompts)`,
+          count: headerCount,
           fallback: vector === 'zero vectors' ? 'vector_zero_results' : offset >= 10 ? 'vector_unavailable' : 'none',
         });
       }
       expect(pages).toEqual(expected);
       expect(calls).toBe(5);
     });
+  }
+
+  // The reported defect (#8143): with search by meaning enabled, date-ordered
+  // text pages advanced each kind's offset by the page size and skipped the
+  // rows the merged index holds. Every page must walk the whole list.
+  for (const mode of ['ranked', 'empty', 'unavailable'] as const) {
+    for (const orderBy of ['date_desc', 'date_asc'] as const) {
+      it(`walks date-ordered text pages without skipping rows with search by meaning ${mode} (${orderBy})`, async () => {
+        const { vectors, manager } = fixture();
+        if (mode === 'empty') vectors.searchByMeaning = async () => [];
+        if (mode === 'unavailable') vectors.searchByMeaning = async () => {
+          throw new MeaningSearchUnavailableError('Controlled vector outage');
+        };
+        const kinds = (n: number) => [`${n}`, `S${n}`, `P${n}`];
+        const idsInDateOrder = orderBy === 'date_desc'
+          ? [1, 2, 3, 4, 5, 6, 7, 8].flatMap(kinds)
+          : [8, 7, 6, 5, 4, 3, 2, 1].flatMap(kinds);
+        await withSearchRoute(manager(), async url => {
+          const page = async (offset: number, limit: number) => textRowIds(await fetchTextPage(url, {
+            query: 'Authentication', orderBy, limit: String(limit), offset: String(offset),
+          }));
+          // One page holding every row is the list the smaller pages must walk.
+          const whole = await page(0, 24);
+          expect(whole).toEqual(idsInDateOrder);
+          const walked: string[] = [];
+          for (const offset of [0, 5, 10, 15, 20, 25]) walked.push(...await page(offset, 5));
+          expect(walked).toEqual(whole);
+        });
+      });
+    }
   }
 
   it('pages the fused text index when limit is omitted', async () => {

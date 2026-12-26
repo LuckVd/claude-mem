@@ -569,12 +569,16 @@ export class SearchManager {
       options.offset = 0;
       options.limit = pageOffset + pageLimit;
     }
-    // Relevance uses a fixed voting window. Date-ordered vector searches
-    // expand their candidate pool on deeper pages and still page per kind.
-    // Choose before retrieval so keyword fallback uses the same page boundary.
+    // The mixed text index (MCP search tool, DSH mem_search) merges every
+    // requested kind into one list, so its offset counts rows of that list and
+    // must apply once after the kinds combine — in every order, with or
+    // without search by meaning. Choose before retrieval so keyword fallback
+    // uses the same page boundary. Date-ordered vector searches still widen
+    // their candidate pool on deeper pages (see searchVector), so a walk that
+    // crosses a widening step can revisit rows; within one pool the per-kind
+    // prefixes the merged page reads are stable.
     const dateOrdered = options.orderBy === 'date_desc' || options.orderBy === 'date_asc';
-    const pagesMergedIndex = (!textSearch || this.vectorSearch === null || !dateOrdered)
-      && format !== 'json' && format !== 'export' && !exactId && pageOffset > 0
+    const pagesMergedIndex = format !== 'json' && format !== 'export' && !exactId && pageOffset > 0
       && [searchObservations, searchSessions, searchPrompts].filter(Boolean).length > 1;
     const sqliteOptions = pagesMergedIndex ? { ...options, offset: 0, limit: pageOffset + pageLimit } : options;
 
@@ -655,7 +659,9 @@ export class SearchManager {
             { ...pageOptions, files }, { searchObservations, searchSessions, searchPrompts },
           ));
         }
-        // The mixed text index needs each ranked prefix until the kinds are combined.
+        // Per-kind consumers (JSON, export, exact id, first page) page each kind
+        // by its own offset; the merged text index keeps the whole per-kind
+        // prefix and applies the offset once after the kinds combine below.
         if (!pagesMergedIndex) {
           observations = observations.slice(offset, end);
           sessions = sessions.slice(offset, end);
