@@ -75,6 +75,10 @@ interface ContextInjectRequest {
   compactionNote?: { text: string; maxBodyChars: number };
   /** The asking checkout's branch, as its hook read it; null shows every branch's memory. */
   branchHead: BranchHead | null;
+  /** Set for ContextCacheService refreshes: read behind live traffic and reuse the caller's expanded keys (#8154). */
+  background?: boolean;
+  /** Pre-expanded read keys for these projects, from the render that queued this one. */
+  readKeys?: string[];
 }
 
 interface ContextInjectRender {
@@ -384,6 +388,8 @@ export class SearchRoutes extends BaseRouteHandler {
     sessionStore: ReturnType<SearchManager['getSessionStore']>,
     projects: string[],
     platformSource?: string,
+    /** Reuses the render's expanded keys and queues behind live traffic for a background refresh. */
+    options?: { background?: boolean; readKeys?: string[] },
   ): Promise<boolean> {
     const removalGeneration = this.contextCache?.removalGenerationNow();
     if (removalGeneration !== this.projectsKnownNonEmptyGeneration) {
@@ -395,8 +401,8 @@ export class SearchRoutes extends BaseRouteHandler {
       return true;
     }
     const hasObservations = this.contextReader
-      ? await this.contextReader.hasObservations(projects, platformSource)
-      : hasContextMemory(sessionStore, projects, platformSource);
+      ? await this.contextReader.hasObservations(projects, platformSource, options)
+      : hasContextMemory(sessionStore, projects, platformSource, options?.readKeys);
     if (hasObservations) {
       // The read awaited the context reader: a delete that landed meanwhile
       // makes this positive stale, so only remember it for the same generation.
@@ -408,9 +414,12 @@ export class SearchRoutes extends BaseRouteHandler {
     return false;
   }
 
-  private async readWorkStateEntries(projects: string[]): Promise<WorkStateEntry[]> {
+  private async readWorkStateEntries(
+    projects: string[],
+    options?: { background?: boolean; readKeys?: string[] },
+  ): Promise<WorkStateEntry[]> {
     const store = this.searchManager.getSessionStore();
-    if (this.contextReader) return this.contextReader.workState(projects, store.getLocalSyncDeviceId());
+    if (this.contextReader) return this.contextReader.workState(projects, store.getLocalSyncDeviceId(), options);
     return store.getWorkStateEntries(projects);
   }
 
@@ -982,7 +991,7 @@ export class SearchRoutes extends BaseRouteHandler {
    * route sends with "Include last message" off, before its placeholders are
    * filled: any session may read it, so it never carries a prior reply.
    */
-  async renderContextVariant(keys: ContextCacheKeys): Promise<ContextVariantRender> {
+  async renderContextVariant(keys: ContextCacheKeys, options: { background?: boolean; readKeys?: string[] } = {}): Promise<ContextVariantRender> {
     const rendered = await this.renderContextInjectBody({
       projects: keys.projects,
       cwd: keys.cwd,
@@ -992,6 +1001,8 @@ export class SearchRoutes extends BaseRouteHandler {
       full: false,
       includePriorMessage: false,
       branchHead: keys.branchHead ?? null,
+      ...(options.background ? { background: true } : {}),
+      ...(options.readKeys ? { readKeys: options.readKeys } : {}),
     });
     return { body: rendered.body, cacheable: rendered.cacheable, ...(rendered.readKeys ? { readKeys: rendered.readKeys } : {}) };
   }
@@ -1020,9 +1031,10 @@ export class SearchRoutes extends BaseRouteHandler {
     const workStateEnabled = isWorkStateEnabled(
       process.env.CLAUDE_MEM_WORK_STATE_ENABLED ?? settings.CLAUDE_MEM_WORK_STATE_ENABLED,
     );
+    const readScope = { background: request.background === true, ...(request.readKeys ? { readKeys: request.readKeys } : {}) };
     const workStateSection = request.compactionNote ? request.compactionNote.text : forHuman || !workStateEnabled
       ? ''
-      : buildWorkStateContextSection(await this.readWorkStateEntries(projects), 'placeholders');
+      : buildWorkStateContextSection(await this.readWorkStateEntries(projects, readScope), 'placeholders');
     const withWorkState = (text: string): string =>
       workStateSection && text ? `${workStateSection}\n\n${text}` : workStateSection || text;
 
@@ -1040,7 +1052,7 @@ export class SearchRoutes extends BaseRouteHandler {
     if (isWelcomeHintEnabled(hintEnabledRaw) && !full) {
       const sessionStore = this.searchManager.getSessionStore();
       // Memoized once any project in the set has memory.
-      if (!await this.projectsHaveObservations(sessionStore, projects, platformSource)) {
+      if (!await this.projectsHaveObservations(sessionStore, projects, platformSource, readScope)) {
         const port = process.env.CLAUDE_MEM_WORKER_PORT ?? settings.CLAUDE_MEM_WORKER_PORT;
         const viewerUrl = getViewerBaseUrl(port);
         const promo = proTrialLine('welcome-hint', process.env.CLAUDE_MEM_PRO_PLAN ?? settings.CLAUDE_MEM_PRO_PLAN);
@@ -1082,6 +1094,8 @@ export class SearchRoutes extends BaseRouteHandler {
     }, forHuman, {
       execution: this.contextReader ? 'worker' : 'inline',
       reader: this.contextReader ?? undefined,
+      background: request.background === true,
+      ...(request.readKeys ? { readKeys: request.readKeys } : {}),
       ...contextModeOptions(request.projectMode, platformSource),
     });
     return { body: contextResult.text, stats: contextResult.stats, cacheable,

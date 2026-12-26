@@ -13,6 +13,10 @@ export interface ContextReadOptions {
   mode?: ModeConfig;
   /** The mode the shared Rules + Tools file describes; the worker's global mode when absent. */
   globalMode?: ModeConfig;
+  /** Pre-expanded read keys (projectReadKeys' answer), so the read skips its own expansion pass. */
+  readKeys?: string[];
+  /** Queue this read behind live SessionStart traffic instead of ahead of it (background cache refreshes). */
+  background?: boolean;
 }
 
 export interface ContextReadResult {
@@ -30,10 +34,12 @@ export interface ContextRenderRequest {
   /** The worker's global mode, when the render uses another (a project's, or one widened by GStack). */
   globalMode?: ModeConfig;
   config: ContextConfig;
+  /** Pre-expanded read keys for this render's projects; the reader skips its own projectReadKeys pass. */
+  readKeys?: string[];
 }
 
 export interface ContextReadExecutor {
-  render(request: ContextRenderRequest): Promise<ContextReadResult>;
+  render(request: ContextRenderRequest, options?: { background?: boolean }): Promise<ContextReadResult>;
 }
 
 export interface ContextReadMethods {
@@ -42,8 +48,8 @@ export interface ContextReadMethods {
     result: ContextReadResult;
   };
   readKeys: { input: { projects: string[] }; result: string[] };
-  workState: { input: { projects: string[]; localDeviceId: string }; result: WorkStateEntry[] };
-  hasObservations: { input: { projects: string[]; platformSource?: string }; result: boolean };
+  workState: { input: { projects: string[]; localDeviceId: string; readKeys?: string[] }; result: WorkStateEntry[] };
+  hasObservations: { input: { projects: string[]; platformSource?: string; readKeys?: string[] }; result: boolean };
   projectsForCwd: { input: { cwd: string }; result: string[] };
   searchObservations: { input: { query: string | undefined; options: SearchOptions }; result: ObservationSearchResult[] };
   searchSessions: { input: { query: string | undefined; options: SearchOptions }; result: SessionSummarySearchResult[] };

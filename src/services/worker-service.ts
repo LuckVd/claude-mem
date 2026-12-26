@@ -1580,11 +1580,11 @@ export class WorkerService implements WorkerRef {
       // Precomputed SessionStart context (liveness plan, Phase 6): the route
       // records each live render, the service re-renders on writes.
       this.contextCacheService = new ContextCacheService({
-        renderVariant: (keys) => {
+        renderVariant: (keys, options) => {
           if (!this.searchRoutes) throw new Error('Context cache render before search routes exist');
-          return this.searchRoutes.renderContextVariant(keys);
+          return this.searchRoutes.renderContextVariant(keys, options);
         },
-        expandProjectReadKeys: (projects) => contextReader.readKeys(projects),
+        expandProjectReadKeys: (projects, options) => contextReader.readKeys(projects, options),
         listCatalogProjects: () => this.dbManager.getSessionStore().getProjectCatalog().projects,
         // Local-first: the local db is the source of truth, so the files are
         // servable with or without cloud sync. Sync applies other devices' ops in

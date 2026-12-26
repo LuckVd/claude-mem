@@ -56,17 +56,17 @@ async function execute(request: ContextReadRequest): Promise<unknown> {
     case 'render':
       if (resolveRuntimeContext().runtime !== 'worker') throw new Error('Context render reader only supports local SQLite');
       ModeManager.getInstance().useModeSnapshot(request.input.mode, request.input.globalMode);
-      return generateContextWithStats(request.input.context, request.input.forHuman, { config: request.input.config });
+      return generateContextWithStats(request.input.context, request.input.forHuman, { config: request.input.config, readKeys: request.input.readKeys });
     case 'readKeys':
       return readDatabase(db => projectReadKeys(db, request.input.projects));
     case 'workState':
       return readDatabase(db => scopeWorkStateEntries(
-        getWorkStateEntries(db, projectReadKeys(db, request.input.projects), undefined, request.input.localDeviceId),
+        getWorkStateEntries(db, request.input.readKeys ?? projectReadKeys(db, request.input.projects), undefined, request.input.localDeviceId),
         request.input.projects,
       ));
     case 'hasObservations':
       // The protocol name also identifies the read in timeout telemetry.
-      return readDatabase(db => hasContextMemory({ db }, request.input.projects, request.input.platformSource));
+      return readDatabase(db => hasContextMemory({ db }, request.input.projects, request.input.platformSource, request.input.readKeys));
     case 'projectsForCwd':
       return getProjectContext(request.input.cwd).allProjects;
     case 'searchObservations':

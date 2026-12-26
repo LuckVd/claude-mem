@@ -193,4 +193,74 @@ describe('context reader deadlines', () => {
     expect(Date.now() - started).toBeLessThan(1_000);
     await expect(rejection).resolves.toMatchObject({ message: 'Context reader closed' });
   });
+
+  it('holds background reads while a live read is queued, and releases them one at a time after it finishes (#8154)', async () => {
+    const workers: ScriptedWorker[] = [];
+    const reader = new ContextReadWorkerClient({
+      requestTimeoutMs: 5_000,
+      terminateTimeoutMs: 40,
+      createWorker: () => {
+        const worker = new ScriptedWorker('silent', true);
+        workers.push(worker);
+        return worker;
+      },
+    });
+
+    // Nothing live is queued: the first background read posts as usual.
+    const firstBackground = reader.readKeys(['bg-1'], { background: true });
+    // A live read posts at once and the next background read holds.
+    const live = reader.readKeys(['live']);
+    const secondBackground = reader.workState(['bg-2'], '', { background: true });
+
+    expect(workers[0].messages.map(message => (message.input as { projects: string[] }).projects))
+      .toEqual([['bg-1'], ['live']]);
+
+    // The background read finishing ahead of the live one releases nothing:
+    // the live read is still queued.
+    workers[0].answer(workers[0].messages[0].id);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(workers[0].messages).toHaveLength(2);
+    await expect(firstBackground).resolves.toEqual(['replaced']);
+
+    // The live read finishing releases exactly one held read; the worker's
+    // inbox never holds more than one background read beyond the running one.
+    workers[0].answer(workers[0].messages[1].id);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(workers[0].messages.map(message => message.method)).toEqual(['readKeys', 'readKeys', 'workState']);
+    workers[0].answer(workers[0].messages[2].id);
+    await expect(live).resolves.toEqual(['replaced']);
+    await expect(secondBackground).resolves.toEqual(['replaced'] as never);
+    await reader.close();
+  });
+
+  it('waits with a background read while a live read runs, never touching the healthy reader (#8154)', async () => {
+    const workers: ScriptedWorker[] = [];
+    const reader = new ContextReadWorkerClient({
+      requestTimeoutMs: 400,
+      terminateTimeoutMs: 40,
+      createWorker: () => {
+        const worker = new ScriptedWorker('silent', true);
+        workers.push(worker);
+        return worker;
+      },
+    });
+
+    const live = reader.readKeys(['live']);
+    const held = reader.readKeys(['bg'], { background: true });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    // Held: never posted, and the reader answering the live read is untouched.
+    expect(workers[0].messages.map(message => (message.input as { projects: string[] }).projects)).toEqual([['live']]);
+    expect(workers[0].terminateCalls).toBe(0);
+
+    // The live read finishes; the held read posts with a fresh deadline.
+    workers[0].answer(workers[0].messages[0].id);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(workers[0].messages).toHaveLength(2);
+    workers[0].answer(workers[0].messages[1].id);
+    await expect(live).resolves.toEqual(['replaced']);
+    await expect(held).resolves.toEqual(['replaced']);
+    expect(workers).toHaveLength(1);
+    expect(workers[0].terminateCalls).toBe(0);
+    await reader.close();
+  });
 });

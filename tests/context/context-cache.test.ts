@@ -1029,3 +1029,48 @@ describe('stored SessionStart project catalog (#6403)', () => {
     }
   });
 });
+
+describe('ContextCacheService per-project variant cap (#8154)', () => {
+  const flush = async (service: ContextCacheService) => {
+    await service.flushPendingRenders();
+    service.stop();
+  };
+
+  it('evicts the oldest variants of an over-cap root before touching other roots', async () => {
+    let tick = 0;
+    const service = new ContextCacheService({
+      debounceMs: 60_000,
+      maxVariantsPerProject: 2,
+      renderVariant: async () => ({ body: 'capped render', cacheable: true }),
+      expandProjectReadKeys: projects => projects,
+      now: () => ++tick,
+    });
+    const root = 'cap-repo';
+    const worktreeKeys = ['wt-a', 'wt-b', 'wt-c'].map(wt => contextCacheKeys([root, `${root}/${wt}`], 'claude', false));
+    const otherKeys = contextCacheKeys(['cap-other-root'], 'claude', false);
+    const written = [...worktreeKeys, otherKeys];
+    try {
+      service.start();
+      // Earlier describes in this file leave index entries behind (one data dir
+      // per bun test process), so all counts are relative to the start state.
+      const before = service.knownVariantCount();
+      // The third worktree variant of one root breaches the cap; the root's
+      // oldest variant (wt-a) gives its slot up.
+      for (const key of worktreeKeys) {
+        await service.recordLiveRender(key, { body: 'live', cacheable: true }, Date.now());
+      }
+      expect(service.knownVariantCount()).toBe(before + 2);
+      expect(readContextCache(worktreeKeys[0], Date.now())).toBeNull();
+      expect(readContextCache(worktreeKeys[1], Date.now())).not.toBeNull();
+      expect(readContextCache(worktreeKeys[2], Date.now())).not.toBeNull();
+
+      // Another root is never evicted for the first root's churn.
+      await service.recordLiveRender(otherKeys, { body: 'live', cacheable: true }, Date.now());
+      expect(service.knownVariantCount()).toBe(before + 3);
+      expect(readContextCache(otherKeys, Date.now())).not.toBeNull();
+    } finally {
+      await flush(service);
+      for (const key of written) rmSync(contextCacheFilePath(key), { force: true });
+    }
+  });
+});

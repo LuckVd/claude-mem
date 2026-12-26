@@ -245,25 +245,55 @@ export function queryObservationsNewest(
 }
 
 /** The welcome hint is for a checkout with neither kind of timeline memory. */
-export function hasContextMemory(db: DatabaseOwner, requestedProjects: string[], platformSource?: string): boolean {
-  const projects = projectReadKeys(db.db, requestedProjects);
+export function hasContextMemory(
+  db: DatabaseOwner,
+  requestedProjects: string[],
+  platformSource?: string,
+  /** Pre-expanded read keys (projectReadKeys' answer) from the same render, so this read skips its own expansion. */
+  expandedReadKeys?: string[],
+): boolean {
+  const projects = expandedReadKeys ?? projectReadKeys(db.db, requestedProjects);
   if (projects.length === 0) return false;
-  // Reuse the same bindings in each branch. An all-projects request may have
-  // many keys, and the first matching row is enough.
-  const projectParams = projects.map((_, index) => `?${index + 1}`).join(',');
-  const sourceParam = `?${projects.length + 1}`;
-  const branches = ['observations', 'session_summaries'].map(table => `
-    SELECT 1 FROM ${table} m
-    LEFT JOIN sdk_sessions s ON m.memory_session_id = s.memory_session_id
-    WHERE (m.project COLLATE NOCASE IN (${projectParams})
-       OR m.merged_into_project COLLATE NOCASE IN (${projectParams}))
-      AND (${sourceParam} IS NULL OR s.platform_source = ${sourceParam})`);
-  const statement = db.db.prepare(`${branches.join(' UNION ALL ')} LIMIT 1`);
-  try {
-    return Boolean(statement.get(...projects, platformSource ?? null));
-  } finally {
-    statement.finalize();
+  // One equality branch per (table, column, key): a single OR across `project`
+  // and `merged_into_project` makes SQLite give up the v63/v64 NOCASE indexes
+  // and scan the table (seconds on hundreds of thousands of rows, #8154),
+  // while each branch seeks its index and the UNION stops at the first match.
+  // A source filter keeps the session join (a row without a session never
+  // matched it); without a source no row can fail the old `? IS NULL` term,
+  // so the join drops out entirely. Keys are batched because a compound
+  // SELECT accepts at most 500 terms and each key adds one branch per column
+  // per table, the same bound the newest-per-key queries batch by.
+  const tables = ['observations', 'session_summaries'] as const;
+  const branch = (table: string, column: string, key: string): { sql: string; params: string[] } =>
+    platformSource
+      ? {
+        sql: `SELECT 1 FROM ${table} m
+      LEFT JOIN sdk_sessions s ON m.memory_session_id = s.memory_session_id
+      WHERE m.${column} COLLATE NOCASE = ? AND s.platform_source = ?`,
+        params: [key, platformSource],
+      }
+      : { sql: `SELECT 1 FROM ${table} m WHERE m.${column} COLLATE NOCASE = ?`, params: [key] };
+  const keysPerQuery = Math.max(1, Math.floor(PROJECT_KEYS_PER_QUERY / (PROJECT_KEY_COLUMNS.length * tables.length)));
+  for (let start = 0; start < projects.length; start += keysPerQuery) {
+    const parts: string[] = [];
+    const params: string[] = [];
+    for (const table of tables) {
+      for (const key of projects.slice(start, start + keysPerQuery)) {
+        for (const column of PROJECT_KEY_COLUMNS) {
+          const part = branch(table, column, key);
+          parts.push(part.sql);
+          params.push(...part.params);
+        }
+      }
+    }
+    const statement = db.db.prepare(`${parts.join('\n      UNION ALL\n')}\n      LIMIT 1`);
+    try {
+      if (statement.get(...params)) return true;
+    } finally {
+      statement.finalize();
+    }
   }
+  return false;
 }
 
 export function querySummariesMulti(

@@ -82,13 +82,20 @@ export function slowContextReadFields(error: unknown): Record<string, unknown> |
 }
 
 type PendingRead = {
+  id: number;
   method: ContextReadMethod;
+  input: unknown;
   queuedAt: number;
   /** Set when every earlier read has replied, so the reader runs this one. */
   startedAt?: number;
+  /** Requested behind live reads (a background cache refresh, #8154). */
+  background: boolean;
+  /** Waiting for the last live read to finish before it is posted to the reader. */
+  held: boolean;
   resolve(value: unknown): void;
   reject(error: Error): void;
-  timer: ReturnType<typeof setTimeout>;
+  /** Armed only while the read is on the reader (postRead); undefined while held. */
+  timer: ReturnType<typeof setTimeout> | undefined;
 };
 
 interface ContextReadWorkerHandle {
@@ -109,6 +116,13 @@ function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
 export class ContextReadWorkerClient {
   private worker: ContextReadWorkerHandle | null = null;
   private readonly pending = new Map<number, PendingRead>();
+  /**
+   * Background reads not yet posted: while any live read is queued, the reader
+   * is spared the rebuild wave and stays free for SessionStart (#8154). One
+   * held read is released per completion, so the reader's inbox never holds
+   * more than one background read beyond the one running.
+   */
+  private readonly heldReads: PendingRead[] = [];
   /** Timed-out readers whose terminate() has not settled, so their thread still runs, and the read each is stuck in. */
   private readonly stuckReaders = new Map<ContextReadWorkerHandle, ContextReadMethod>();
   private nextId = 0;
@@ -128,20 +142,20 @@ export class ContextReadWorkerClient {
     this.openWorker = options.createWorker ?? (() => this.spawnWorker());
   }
 
-  async render(request: ContextRenderRequest): Promise<ContextReadResult> {
-    return this.request('render', request);
+  async render(request: ContextRenderRequest, options?: { background?: boolean }): Promise<ContextReadResult> {
+    return this.request('render', request, options);
   }
 
-  async readKeys(projects: string[]): Promise<string[]> {
-    return this.request('readKeys', { projects });
+  async readKeys(projects: string[], options?: { background?: boolean }): Promise<string[]> {
+    return this.request('readKeys', { projects }, options);
   }
 
-  async workState(projects: string[], localDeviceId = ''): Promise<WorkStateEntry[]> {
-    return this.request('workState', { projects, localDeviceId });
+  async workState(projects: string[], localDeviceId = '', options?: { background?: boolean; readKeys?: string[] }): Promise<WorkStateEntry[]> {
+    return this.request('workState', { projects, localDeviceId, ...(options?.readKeys ? { readKeys: options.readKeys } : {}) }, options);
   }
 
-  async hasObservations(projects: string[], platformSource?: string): Promise<boolean> {
-    return this.request('hasObservations', { projects, platformSource });
+  async hasObservations(projects: string[], platformSource?: string, options?: { background?: boolean; readKeys?: string[] }): Promise<boolean> {
+    return this.request('hasObservations', { projects, platformSource, ...(options?.readKeys ? { readKeys: options.readKeys } : {}) }, options);
   }
 
   async projectsForCwd(cwd: string): Promise<string[]> {
@@ -198,6 +212,7 @@ export class ContextReadWorkerClient {
       if (reply.ok) request.resolve(reply.result);
       else request.reject(Object.assign(new Error(reply.error.message), { name: reply.error.name }));
       if (this.pending.size === 0) worker.unref();
+      this.releaseHeldReads();
     });
     worker.on('error', error => {
       this.failWorker(worker, error instanceof Error ? error : new Error(String(error)));
@@ -218,40 +233,80 @@ export class ContextReadWorkerClient {
   private request<Method extends ContextReadMethod>(
     method: Method,
     input: ContextReadMethods[Method]['input'],
+    options?: { background?: boolean },
   ): Promise<ContextReadMethods[Method]['result']> {
-    if (this.pending.size >= MAX_PENDING_READS) return Promise.reject(new Error('Context reader queue is full'));
+    if (this.pending.size >= MAX_PENDING_READS || this.heldReads.length >= MAX_PENDING_READS) return Promise.reject(new Error('Context reader queue is full'));
     const stuckReads = [...this.stuckReaders.values()].filter(stuck => stuck === method).length;
     if (stuckReads >= MAX_STUCK_READS_PER_METHOD) return Promise.reject(new ContextReadPausedError(method));
-    const worker = this.getWorker();
     const id = ++this.nextId;
     const queuedAt = Date.now();
+    const background = options?.background === true;
     return new Promise((resolve, reject) => {
       const pending: PendingRead = {
+        id,
         method,
+        input,
         queuedAt,
-        startedAt: this.pending.size === 0 ? queuedAt : undefined,
+        background,
+        held: background && this.hasLiveReads(),
         resolve: value => resolve(value as ContextReadMethods[Method]['result']),
         reject,
-        timer: setTimeout(() => {
-          if (this.pending.get(id) !== pending) return;
-          const now = Date.now();
-          const startedAt = pending.startedAt ?? now;
-          const error = new ContextReadTimeoutError(this.requestTimeoutMs, method, startedAt - queuedAt, now - startedAt);
-          if (this.retireWorker(worker, error)) this.timeoutListener?.(error);
-        }, this.requestTimeoutMs),
+        timer: undefined,
       };
-      unrefTimer(pending.timer);
-      this.pending.set(id, pending);
-      worker.ref();
-      try {
-        worker.postMessage({ id, method, input } as ContextReadRequest);
-      } catch (error) {
-        this.pending.delete(id);
-        clearTimeout(pending.timer);
-        if (this.pending.size === 0) worker.unref();
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
+      // No deadline here: the read's deadline starts when the reader is handed
+      // it (postRead), so a read held behind live reads is neither failed nor
+      // able to retire the healthy reader while it waits (#8154).
+      if (pending.held) this.heldReads.push(pending);
+      else this.postRead(pending);
     });
+  }
+
+  /** True while any live (non-background) read is queued or running. */
+  private hasLiveReads(): boolean {
+    for (const pending of this.pending.values()) {
+      if (!pending.background) return true;
+    }
+    return false;
+  }
+
+  /** Put one queued background read on the reader, live reads having drained. */
+  private releaseHeldReads(): void {
+    if (this.heldReads.length === 0 || this.hasLiveReads()) return;
+    const next = this.heldReads.shift();
+    if (next) this.postRead(next);
+  }
+
+  private postRead(pending: PendingRead): void {
+    pending.held = false;
+    // The reader's deadline starts when the reader is handed the read, not
+    // when it was queued client-side: a read that spent its wait held behind
+    // live reads gets a fresh deadline here (#8154).
+    this.armPostedTimer(pending);
+    const worker = this.getWorker();
+    if (this.pending.size === 0) pending.startedAt = Date.now();
+    this.pending.set(pending.id, pending);
+    worker.ref();
+    try {
+      worker.postMessage({ id: pending.id, method: pending.method, input: pending.input } as ContextReadRequest);
+    } catch (error) {
+      this.pending.delete(pending.id);
+      clearTimeout(pending.timer);
+      if (this.pending.size === 0) worker.unref();
+      pending.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  /** Fail the read and retire the reader when a posted read runs past the deadline (#5374). */
+  private armPostedTimer(pending: PendingRead): void {
+    clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      if (this.pending.get(pending.id) !== pending) return;
+      const now = Date.now();
+      const startedAt = pending.startedAt ?? now;
+      const error = new ContextReadTimeoutError(this.requestTimeoutMs, pending.method, startedAt - pending.queuedAt, now - startedAt);
+      if (this.worker && this.retireWorker(this.worker, error)) this.timeoutListener?.(error);
+    }, this.requestTimeoutMs);
+    unrefTimer(pending.timer);
   }
 
   private failWorker(worker: ContextReadWorkerHandle, error: Error): void {
@@ -276,9 +331,11 @@ export class ContextReadWorkerClient {
 
   private rejectPending(error: Error): void {
     const pending = [...this.pending.values()];
+    const held = [...this.heldReads];
     this.pending.clear();
-    for (const request of pending) {
-      clearTimeout(request.timer);
+    this.heldReads.length = 0;
+    for (const request of [...pending, ...held]) {
+      if (request.timer !== undefined) clearTimeout(request.timer);
       request.reject(error);
     }
   }

@@ -335,10 +335,14 @@ describe('SearchRoutes Welcome Hint', () => {
     handler(req, res as unknown as Response);
     await new Promise(resolve => setImmediate(resolve));
 
+    // One indexed branch per (table, column, key) with the normalized source
+    // bound beside each key: 2 tables x 2 columns x 2 keys x (key, source).
+    expect(presenceQueryStub).toHaveBeenCalledTimes(1);
     expect(presenceQueryStub).toHaveBeenCalledWith(
-      '/path/parent',
-      '/path/worktree',
-      'cursor',
+      '/path/parent', 'cursor', '/path/parent', 'cursor',
+      '/path/worktree', 'cursor', '/path/worktree', 'cursor',
+      '/path/parent', 'cursor', '/path/parent', 'cursor',
+      '/path/worktree', 'cursor', '/path/worktree', 'cursor',
     );
     expect(generateContextStub).toHaveBeenCalledWith(
       expect.objectContaining({

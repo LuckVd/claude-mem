@@ -59,7 +59,33 @@ function changesSessionStartWorkState(invalidation: ContextInvalidation): boolea
 }
 /** Variants kept fresh at once; the oldest-learned one past this is dropped (and its file removed). */
 export const CONTEXT_CACHE_MAX_VARIANTS = 64;
+/**
+ * Variants kept fresh per root project: variants are keyed per checkout
+ * (worktree compound keys, branch heads, colors), so one repository churning
+ * through worktrees used to hold most of the global cap and re-render them
+ * all on every write, pinning the context reader for minutes (#8154). The
+ * oldest-learned variant of an over-cap root is dropped first.
+ */
+export const CONTEXT_CACHE_MAX_VARIANTS_PER_PROJECT = 8;
 const CONTEXT_CACHE_INDEX_FILENAME = 'variants.json';
+
+/**
+ * The parent key shared by a variant's projects: a key every other entry sits
+ * under (`repo` for `['repo', 'repo/worktree']`, in either position). Falls
+ * back to the first entry when the list names unrelated keys (re-keyed or
+ * inherited checkouts).
+ */
+export function contextCacheVariantRoot(projects: string[]): string {
+  for (const candidate of projects) {
+    const folded = candidate.toLowerCase();
+    const prefix = `${folded}/`;
+    if (projects.every(other => {
+      const foldedOther = other.toLowerCase();
+      return foldedOther === folded || foldedOther.startsWith(prefix);
+    })) return candidate;
+  }
+  return projects[0] ?? '';
+}
 
 export interface ContextVariantRender {
   /** The block with its time placeholders, exactly as the live route fills and sends it. */
@@ -71,13 +97,15 @@ export interface ContextVariantRender {
 }
 
 export interface ContextCacheServiceOptions {
-  renderVariant: (keys: ContextCacheKeys) => Promise<ContextVariantRender>;
+  /** `options.readKeys` is the expansion `expandProjectReadKeys` answered for the same render. */
+  renderVariant: (keys: ContextCacheKeys, options?: { background?: boolean; readKeys?: string[] }) => Promise<ContextVariantRender>;
   /** Every stored key a read of `projects` matches (projectReadKeys). */
-  expandProjectReadKeys: (projects: string[]) => string[] | Promise<string[]>;
+  expandProjectReadKeys: (projects: string[], options?: { background?: boolean }) => string[] | Promise<string[]>;
   /** Every project in the local catalog, to keep the hook's stored list current (refreshContextProjectCatalog). */
   listCatalogProjects?: () => string[];
   debounceMs?: number;
   maxVariants?: number;
+  maxVariantsPerProject?: number;
   /** False keeps the files unservable until setServable(true). Default true. */
   initiallyServable?: boolean;
   now?: () => number;
@@ -123,11 +151,13 @@ export class ContextCacheService {
   private servable: boolean;
   private readonly debounceMs: number;
   private readonly maxVariants: number;
+  private readonly maxVariantsPerProject: number;
   private readonly now: () => number;
 
   constructor(private readonly options: ContextCacheServiceOptions) {
     this.debounceMs = options.debounceMs ?? CONTEXT_CACHE_RENDER_DEBOUNCE_MS;
     this.maxVariants = options.maxVariants ?? CONTEXT_CACHE_MAX_VARIANTS;
+    this.maxVariantsPerProject = options.maxVariantsPerProject ?? CONTEXT_CACHE_MAX_VARIANTS_PER_PROJECT;
     this.now = options.now ?? Date.now;
     this.servable = options.initiallyServable ?? true;
   }
@@ -381,12 +411,14 @@ export class ContextCacheService {
       const renderSequenceAtStart = this.beginRenderSequence();
       this.activeVariantIds.add(variantId);
       try {
-        const readKeys = await this.options.expandProjectReadKeys(variant.keys.projects);
+        // Background: this read and the render below queue behind live
+        // SessionStart reads, and the render reuses this expansion (#8154).
+        const readKeys = await this.options.expandProjectReadKeys(variant.keys.projects, { background: true });
         if (this.stopped || this.variants.get(variantId) !== variant) continue;
         // Writes to the pending render's scope still queue a later refresh,
         // without replacing the scope needed to invalidate the body on disk.
         variant.renderReadKeys = new Set([...variant.keys.projects, ...readKeys].map(project => project.toLowerCase()));
-        const render = await this.options.renderVariant(variant.keys);
+        const render = await this.options.renderVariant(variant.keys, { background: true, readKeys });
         // A queued render owns this exact registry entry. Teardown or eviction
         // can remove it while the renderer awaits, and a later live request
         // may already have learned a replacement with the same cache key.
@@ -477,10 +509,17 @@ export class ContextCacheService {
   }
 
   private evictOldestVariants(): void {
-    while (this.variants.size > this.maxVariants) {
+    for (;;) {
+      const totalOver = this.variants.size > this.maxVariants;
+      const overCapRoot = this.overCapRoot();
+      if (!totalOver && overCapRoot === null) return;
+      // The global cap evicts the oldest variant overall; a root over its own
+      // cap (before the global one bites) loses its oldest variants first.
+      const rootToEvict = totalOver ? null : overCapRoot;
       let oldestId: string | null = null;
       let oldestEpoch = Number.POSITIVE_INFINITY;
       for (const [variantId, variant] of this.variants) {
+        if (rootToEvict !== null && contextCacheVariantRoot(variant.keys.projects).toLowerCase() !== rootToEvict) continue;
         if (variant.learnedAtEpochMs < oldestEpoch) {
           oldestEpoch = variant.learnedAtEpochMs;
           oldestId = variantId;
@@ -493,6 +532,19 @@ export class ContextCacheService {
       // An unrefreshed file would be served stale; remove it with its index entry.
       this.removeFile(evicted.keys);
     }
+  }
+
+  /** The root holding more variants than maxVariantsPerProject, if any. */
+  private overCapRoot(): string | null {
+    const counts = new Map<string, number>();
+    let overCap: string | null = null;
+    for (const variant of this.variants.values()) {
+      const root = contextCacheVariantRoot(variant.keys.projects).toLowerCase();
+      const count = (counts.get(root) ?? 0) + 1;
+      counts.set(root, count);
+      if (count > this.maxVariantsPerProject) overCap = root;
+    }
+    return overCap;
   }
 
   private removeOrphanedFiles(): void {
