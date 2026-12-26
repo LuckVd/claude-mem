@@ -3248,6 +3248,19 @@ export function validateNonInteractiveProvider(
       log.info(`Non-interactive run: keeping the configured provider (${persistedProvider}).`);
       return;
     }
+    // A client-only host keeps its provider on the worker it points at: with
+    // CLAUDE_MEM_WORKER_URL set, no local worker runs here that would serve a
+    // default, and defaulting to claude would reach useSubscriptionAuth(),
+    // which rewrites provider, Cloud Sync and Pro Memory settings and wipes
+    // the .env credentials this host never uses (#8177). Keep local settings
+    // untouched for the rest of the update; an explicit --provider still
+    // applies, and a fresh install or a local worker keeps the default below.
+    if (options.update && String(getSetting('CLAUDE_MEM_WORKER_URL') ?? '').trim()) {
+      options.provider = 'claude';
+      options.providerSource = 'persisted';
+      log.info('Non-interactive run: the worker at CLAUDE_MEM_WORKER_URL manages its own provider; local settings stay untouched.');
+      return;
+    }
     options.provider = 'claude';
     options.providerSource = 'default';
     log.info('No --provider given on a non-interactive run: defaulting to your Anthropic plan (local memory).');

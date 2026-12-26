@@ -33,11 +33,11 @@ const ENV_KEYS = [
   'CLAUDE_MEM_ENV_FILE',
   'CLAUDE_MEM_GEMINI_API_KEY', 'CLAUDE_MEM_GEMINI_API_KEYS',
   'CLAUDE_MEM_OPENROUTER_API_KEY', 'CLAUDE_MEM_OPENROUTER_API_KEYS', 'CLAUDE_MEM_OPENROUTER_BASE_URL',
+  'CLAUDE_MEM_WORKER_URL', 'CLAUDE_MEM_WORKER_AUTOSTART',
 ];
 
 /** The provider step of `npx claude-mem update`. */
-async function runUpdateProviderStep(): Promise<{ provider: string; options: InstallOptions }> {
-  const options: InstallOptions = {};
+async function runUpdateProviderStep(options: InstallOptions = {}): Promise<{ provider: string; options: InstallOptions }> {
   validateNonInteractiveProvider(options, createInstallSummary());
   const provider = await promptProvider(options, null, '0.0.0-test');
   return { provider, options };
@@ -171,5 +171,66 @@ describe('npx claude-mem update keeps the configured provider', () => {
     process.env.CLAUDE_MEM_OPENROUTER_API_KEY = 'sk-or-v1-exported';
 
     expect((await runUpdateProviderStep()).provider).toBe('openrouter');
+  });
+
+  // A client-only host (no CLAUDE_MEM_PROVIDER, the worker lives behind
+  // CLAUDE_MEM_WORKER_URL, autostart off) must survive a non-TTY update
+  // without the default-provider writes: no local worker runs here, and the
+  // claude branch would rewrite provider, Cloud Sync and Pro Memory settings
+  // and wipe the .env credentials this host never uses (#8177).
+  const EXTERNAL_WORKER_CLIENT = {
+    CLAUDE_MEM_WORKER_URL: 'https://worker.example.test',
+    CLAUDE_MEM_WORKER_AUTOSTART: 'false',
+    CLAUDE_MEM_CLOUD_SYNC_TOKEN: 'sync-token',
+    CLAUDE_MEM_CLOUD_SYNC_USER_ID: 'user-1',
+    CLAUDE_MEM_CLOUD_SYNC_HUB_URL: 'https://hub.example.test',
+    CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'device-1',
+    CLAUDE_MEM_CLOUD_SYNC_DEVICE_NAME: 'laptop',
+  };
+  const CLIENT_ENV_TEXT = 'ANTHROPIC_API_KEY=sk-ant-local\nANTHROPIC_BASE_URL=https://anthropic.example.test\nANTHROPIC_AUTH_TOKEN=token-local\n';
+
+  it('leaves provider, Cloud Sync and .env credentials untouched on a client-only host', async () => {
+    const before = writeSettings({ ...EXTERNAL_WORKER_CLIENT });
+    writeFileSync(process.env.CLAUDE_MEM_ENV_FILE!, CLIENT_ENV_TEXT);
+
+    const { provider, options } = await runUpdateProviderStep({ update: true });
+
+    expect(provider).toBe('claude');
+    expect(options.providerSource).toBe('persisted');
+    expect(readFileSync(USER_SETTINGS_PATH, 'utf-8')).toBe(before);
+    expect(readFileSync(process.env.CLAUDE_MEM_ENV_FILE!, 'utf-8')).toBe(CLIENT_ENV_TEXT);
+  });
+
+  it('keeps the default-provider behavior for a local worker under its own manager (autostart off, no URL)', async () => {
+    writeSettings({ CLAUDE_MEM_WORKER_AUTOSTART: 'false', CLAUDE_MEM_CLOUD_SYNC_TOKEN: 'sync-token' });
+
+    const { provider, options } = await runUpdateProviderStep({ update: true });
+
+    expect(provider).toBe('claude');
+    expect(options.providerSource).toBe('default');
+    const after = JSON.parse(readFileSync(USER_SETTINGS_PATH, 'utf-8')) as Record<string, string>;
+    expect(after.CLAUDE_MEM_PROVIDER).toBe('claude');
+  });
+
+  it('keeps the default-provider behavior for a fresh install on a client-only host', async () => {
+    writeSettings({ ...EXTERNAL_WORKER_CLIENT });
+
+    const { provider, options } = await runUpdateProviderStep();
+
+    expect(provider).toBe('claude');
+    expect(options.providerSource).toBe('default');
+    const after = JSON.parse(readFileSync(USER_SETTINGS_PATH, 'utf-8')) as Record<string, string>;
+    expect(after.CLAUDE_MEM_PROVIDER).toBe('claude');
+  });
+
+  it('still applies an explicit --provider claude on a client-only host', async () => {
+    writeSettings({ ...EXTERNAL_WORKER_CLIENT });
+
+    const { provider } = await runUpdateProviderStep({ update: true, provider: 'claude', providerSource: 'flag' });
+
+    expect(provider).toBe('claude');
+    const after = JSON.parse(readFileSync(USER_SETTINGS_PATH, 'utf-8')) as Record<string, string>;
+    expect(after.CLAUDE_MEM_PROVIDER).toBe('claude');
+    expect(after.CLAUDE_MEM_CLOUD_SYNC_TOKEN).toBe('');
   });
 });
