@@ -109,7 +109,9 @@ describe('transcript-parser tail read', () => {
 
   it('grows the window when the last assistant text sits past the first tail window', () => {
     // 3 KB of tool_result filler AFTER the last text turn; first window is 512 B.
-    writeFileSync(path, [assistantLine('buried answer', 'claude-sonnet-4-5'), toolResultLine(3000), userLine('tail')].join('\n') + '\n');
+    // The filler is the turn's own tool run-up (user-role tool results are not
+    // turn boundaries), so the buried answer is still the current turn's text.
+    writeFileSync(path, [assistantLine('buried answer', 'claude-sonnet-4-5'), toolResultLine(3000)].join('\n') + '\n');
     const opts = { initialBytes: 512, maxChunkBytes: 1024 * 1024 };
     expect(extractLastMessage(path, 'assistant', false, opts)).toBe('buried answer');
     expect(extractLastAssistantTurn(path, false, opts)).toEqual({ text: 'buried answer', model: 'claude-sonnet-4-5' });
@@ -163,10 +165,15 @@ describe('transcript-parser tail read', () => {
   it('carries a single line that spans many chunks without tearing it', () => {
     // One 1 MB tool_result line walked with 16 KB chunks: the line is torn
     // across ~64 chunk boundaries and must be reassembled, and the assistant
-    // text before it must still parse.
-    writeFileSync(path, [assistantLine('before the giant line'), toolResultLine(1_000_000), userLine('tail')].join('\n') + '\n');
+    // text before it must still parse. The tool result belongs to the text
+    // turn above it, so the walk may cross it; a real trailing request would
+    // close the turn instead (covered by the boundary tests).
+    writeFileSync(path, [assistantLine('before the giant line'), toolResultLine(1_000_000)].join('\n') + '\n');
     const opts = { initialBytes: 16 * 1024, maxChunkBytes: 16 * 1024 };
     expect(extractLastMessage(path, 'assistant', false, opts)).toBe('before the giant line');
+    // The user reader crosses assistant records the same way, so the same
+    // fixture with a trailing request still finds it.
+    writeFileSync(path, [assistantLine('before the giant line'), toolResultLine(1_000_000), userLine('tail')].join('\n') + '\n');
     expect(extractLastMessage(path, 'user', false, opts)).toBe('tail');
   });
 

@@ -67,7 +67,7 @@ describe('cursor-extraction: extractLastMessage Cursor JSONL compatibility', () 
     expect(extractLastMessage(transcriptPath, 'assistant')).toBe('hi from cursor');
   });
 
-  it('skips a tool-only last assistant turn and returns the previous text-bearing one (Bug C regression)', () => {
+  it('stops at the newest user request: a tool-only turn after it yields the tool description, not the previous answer (#8229)', () => {
     const lines = [
       { role: 'user', message: { content: [{ type: 'text', text: 'q1' }] } },
       { role: 'assistant', message: { content: [{ type: 'text', text: 'real answer' }] } },
@@ -76,7 +76,37 @@ describe('cursor-extraction: extractLastMessage Cursor JSONL compatibility', () 
     ];
     writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n'));
 
-    expect(extractLastMessage(transcriptPath, 'assistant')).toBe('real answer');
+    // The tool-only turn is the CURRENT turn's only assistant record; the
+    // older answer belongs to q1 and must not be sent for q2.
+    expect(extractLastMessage(transcriptPath, 'assistant'))
+      .toBe('[Session ended mid-task. Last tools used: Shell(ls)]');
+  });
+
+  it('returns text from within the same turn across its own tool results (#8229)', () => {
+    const lines = [
+      { role: 'user', message: { content: [{ type: 'text', text: 'q1' }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'previous answer' }] } },
+      { role: 'user', message: { content: [{ type: 'text', text: 'q2' }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'working on q2' }, { type: 'tool_use', name: 'Shell', input: { command: 'ls' } }] } },
+      { role: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      { role: 'assistant', message: { content: [{ type: 'tool_use', name: 'Shell', input: { command: 'ls -la' } }] } },
+    ];
+    writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n'));
+
+    // The tool result user record is part of the q2 turn; 'working on q2' is
+    // still the newest text inside that turn.
+    expect(extractLastMessage(transcriptPath, 'assistant')).toBe('working on q2');
+  });
+
+  it('returns "" when the newest user request has no assistant reply yet (#8229)', () => {
+    const lines = [
+      { role: 'user', message: { content: [{ type: 'text', text: 'q1' }] } },
+      { role: 'assistant', message: { content: [{ type: 'text', text: 'real answer' }] } },
+      { role: 'user', message: { content: [{ type: 'text', text: 'q2' }] } },
+    ];
+    writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n'));
+
+    expect(extractLastMessage(transcriptPath, 'assistant')).toBe('');
   });
 
   it('still returns "" when no assistant turn exists at all', () => {

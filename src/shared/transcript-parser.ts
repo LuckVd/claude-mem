@@ -237,6 +237,7 @@ function extractLastTurnBackward(
   let model: string | undefined;
   let bytesPastText = 0;
   const kimiStep: KimiAssistantStep = { parts: [] };
+  const turnState: AssistantTurnScanState = { boundarySeen: false };
   const modelBudget = Math.max(0, tailOptions?.modelSearchBudgetBytes ?? TRANSCRIPT_MODEL_SEARCH_BUDGET_BYTES);
 
   const result = scanTranscriptBackward(
@@ -250,8 +251,10 @@ function extractLastTurnBackward(
       if (wantModel && model === undefined) {
         model = extractLastAssistantModelFromJsonl(chunkText);
       }
-      if (text === undefined) {
-        const hit = findLastMessageInChunk(chunkText, role, stripSystemReminders, kimiStep, isFirstChunkOfFile);
+      // Once the current turn is closed, older chunks are previous turns:
+      // they can change neither the text nor the latched fallback.
+      if (text === undefined && !turnState.boundarySeen) {
+        const hit = findLastMessageInChunk(chunkText, role, stripSystemReminders, kimiStep, isFirstChunkOfFile, turnState);
         if (hit.kind === 'text') {
           text = hit.text;
         } else if (hit.kind !== 'none' && fallbackText === null) {
@@ -262,7 +265,7 @@ function extractLastTurnBackward(
         }
       }
       const modelSettled = !wantModel || model !== undefined || bytesPastText >= modelBudget;
-      const done = text !== undefined && modelSettled;
+      const done = (text !== undefined || turnState.boundarySeen) && modelSettled;
       if (done || isFirstChunkOfFile) {
         return { text: text ?? fallbackText ?? '', model };
       }
@@ -549,6 +552,10 @@ export function extractLastMessageFromJsonl(
  * NEWEST chunk that holds a usable matching turn is the fallback a whole-file read
  * would return, so it is latched there and never replaced by an older chunk's
  * tool description; `none` says nothing about the file and is skipped.
+ *
+ * "Whole file" still means the CURRENT turn: when the scan is looking for the
+ * assistant message, a later user request closes the turn, and the walk stops
+ * there instead of resurfacing a previous request's answer (#8229).
  */
 export interface LastMessageHit {
   kind: 'text' | 'synthesized' | 'blank' | 'none';
@@ -560,7 +567,51 @@ export function findLastMessageInJsonl(
   role: 'user' | 'assistant',
   stripSystemReminders: boolean
 ): LastMessageHit {
-  return findLastMessageInChunk(content, role, stripSystemReminders, { parts: [] }, true);
+  return findLastMessageInChunk(content, role, stripSystemReminders, { parts: [] }, true, { boundarySeen: false });
+}
+
+/**
+ * State the assistant-text backward walk carries across disk chunks. Once a
+ * user request has closed the current turn, older chunks hold only previous
+ * turns and must contribute neither text nor a fallback.
+ */
+interface AssistantTurnScanState {
+  boundarySeen: boolean;
+}
+
+/**
+ * Whether a user-role entry opens a NEW request turn (Claude Code / Cursor
+ * / Antigravity JSONL). Claude Code writes tool results as user-role records
+ * with `tool_result` content blocks - those belong to the assistant turn that
+ * produced them and must not end the walk. A real prompt is string content,
+ * or blocks that still carry text or media after system reminders are
+ * stripped - the same rule turn-transcript.ts uses to find the most recent
+ * actual prompt. `isMeta` records (command outputs, injected notices) never
+ * open a turn. Kimi wire is exempt: its step-marker recovery deliberately
+ * preserves earlier replies across a missing step boundary (#7565), and its
+ * user records there are not request boundaries for this walk.
+ */
+function userEntryStartsNewTurn(
+  line: any,
+  kimiRole: 'user' | 'assistant' | undefined,
+  antigravityRole: 'user' | 'assistant' | undefined,
+): boolean {
+  if (kimiRole !== undefined) return false;
+  if (line.isMeta === true) return false;
+  const content = antigravityRole !== undefined ? line.content : line.message?.content;
+  if (typeof content === 'string') return !!stripSystemReminderBlocks(content).trim();
+  if (!Array.isArray(content)) return false;
+  let hasMedia = false;
+  let promptText = '';
+  for (const block of content) {
+    if (block?.type === 'tool_result') continue;
+    if (block?.type === 'image' || block?.type === 'document') hasMedia = true;
+    else if (block?.type === 'text' && typeof block.text === 'string') promptText += block.text;
+  }
+  // Media without text is a real (image-only) prompt. Anything else that
+  // strips to no prompt - a bare tool result, an empty content array - is
+  // part of the turn the walk is still inside of.
+  return hasMedia || !!stripSystemReminderBlocks(promptText).trim();
 }
 
 function findLastMessageInChunk(
@@ -569,6 +620,7 @@ function findLastMessageInChunk(
   stripSystemReminders: boolean,
   kimiStep: KimiAssistantStep,
   isFirstChunkOfFile: boolean,
+  turnState?: AssistantTurnScanState,
 ): LastMessageHit {
   let lastEmptyText: string | null = null;
   let lastEmptyKind: 'synthesized' | 'blank' = 'blank';
@@ -582,6 +634,15 @@ function findLastMessageInChunk(
       ? ANTIGRAVITY_TYPE_TO_ROLE[line.type]
       : undefined;
     const lineRole = kimiRole ?? antigravityRole ?? line.type ?? line.role;
+    // A user request newer than the assistant records below it closes the
+    // current turn (#8229): stop before resurfacing a previous request's
+    // answer, and report whatever the current turn itself produced.
+    if (role === 'assistant' && lineRole === 'user'
+      && turnState !== undefined && !turnState.boundarySeen
+      && userEntryStartsNewTurn(line, kimiRole, antigravityRole)) {
+      turnState.boundarySeen = true;
+      break;
+    }
     if (lineRole !== role) continue;
 
     let text: string;
